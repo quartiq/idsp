@@ -8,68 +8,86 @@ const CIRCULAR: u8 = 0;
 const HYPERBOLIC: u8 = 1;
 const LINEAR: u8 = 2;
 
+const CORDIC_HYPERBOLIC_STEPS: [(u8, i32); 32] = {
+    let mut steps = [(0u8, 0i32); 32];
+    let mut out = 0;
+    let mut k = 4usize;
+    let mut idx = 0;
+    while idx < CORDIC_HYPERBOLIC.len() {
+        let i = idx + 1;
+        let a = CORDIC_HYPERBOLIC[idx];
+        steps[out] = (i as u8, a);
+        out += 1;
+        if i == k {
+            steps[out] = (i as u8, a);
+            out += 1;
+            k = 3 * i + 1;
+        }
+        idx += 1;
+    }
+    assert!(out == 32);
+    steps
+};
+
+#[inline(always)]
+fn cordic_step<const VECTORING: bool, const COORD: u8>(
+    x: i32,
+    y: i32,
+    z: i32,
+    shift: usize,
+    a: i32,
+) -> (i32, i32, i32) {
+    // Branchless direction mask: 0 when rotating/vectoring "lower"
+    // (`y <= 0` in vectoring mode, `z >= 0` in rotation mode), -1 otherwise.
+    let mask = if VECTORING {
+        -i32::from(y > 0)
+    } else {
+        z >> 31
+    };
+    let dx = y >> shift;
+    let dy = x >> shift;
+    let x = match COORD {
+        CIRCULAR => x.wrapping_add(mask).wrapping_sub(dx ^ mask),
+        HYPERBOLIC => x.wrapping_sub(mask).wrapping_add(dx ^ mask),
+        _ => x,
+    };
+    let y = y.wrapping_sub(mask).wrapping_add(dy ^ mask);
+    let z = z.wrapping_add(mask).wrapping_sub(a ^ mask);
+    (x, y, z)
+}
+
 /// Generic CORDIC
 #[inline]
 fn cordic<const VECTORING: bool, const COORD: u8>(
     mut x: i32,
     mut y: i32,
     mut z: i32,
-    iter: Option<usize>,
 ) -> (i32, i32) {
-    // Microrotation table
-    let a = match COORD {
-        CIRCULAR => &CORDIC_CIRCULAR,
-        _ => &CORDIC_HYPERBOLIC,
-    };
-    // MSB
-    let left = if VECTORING {
-        x < 0
+    // MSB quadrant fold: negate (x, y) and flip the MSB of z in the left half-plane.
+    let left_mask = if VECTORING {
+        x >> 31
     } else {
-        z.wrapping_sub(i32::MIN >> 1) < 0
+        z.wrapping_sub(i32::MIN >> 1) >> 31
     };
-    if left {
-        x = -x;
-        y = -y;
-        z = z.wrapping_sub(i32::MIN);
-    }
-    // Hyperbolic repetition marker
-    let mut k = 4;
-    for (mut i, &(mut a)) in a[..iter.unwrap_or(a.len())].iter().enumerate() {
-        // For linear mode the microrotations are computed, not looked up
-        if COORD == LINEAR {
-            a = (i32::MIN as u32 >> i) as _;
+    x = (x ^ left_mask).wrapping_sub(left_mask);
+    y = (y ^ left_mask).wrapping_sub(left_mask);
+    z ^= left_mask & i32::MIN;
+
+    match COORD {
+        CIRCULAR => {
+            for (i, &a) in CORDIC_CIRCULAR.iter().enumerate() {
+                (x, y, z) = cordic_step::<VECTORING, CIRCULAR>(x, y, z, i, a);
+            }
         }
-        // Hyperbolic starts at i = 1
-        if COORD == HYPERBOLIC {
-            i += 1;
+        HYPERBOLIC => {
+            for &(sh, a) in &CORDIC_HYPERBOLIC_STEPS {
+                (x, y, z) = cordic_step::<VECTORING, HYPERBOLIC>(x, y, z, sh as usize, a);
+            }
         }
-        // Hyperbolic repeats some rotations for convergence
-        let repeat = if COORD == HYPERBOLIC && i == k {
-            k = 3 * i + 1;
-            2
-        } else {
-            1
-        };
-        for _ in 0..repeat {
-            // "sigma"
-            let lower = if VECTORING { y <= 0 } else { z >= 0 };
-            let (dx, dy) = (y >> i, x >> i);
-            if lower {
-                if COORD == CIRCULAR {
-                    x -= dx;
-                } else if COORD == HYPERBOLIC {
-                    x += dx;
-                }
-                y += dy;
-                z = z.wrapping_sub(a);
-            } else {
-                if COORD == CIRCULAR {
-                    x += dx;
-                } else if COORD == HYPERBOLIC {
-                    x -= dx;
-                }
-                y -= dy;
-                z = z.wrapping_add(a);
+        _ => {
+            for i in 0..CORDIC_HYPERBOLIC.len() {
+                let a = (i32::MIN as u32 >> i) as i32;
+                (x, y, z) = cordic_step::<VECTORING, LINEAR>(x, y, z, i, a);
             }
         }
     }
@@ -77,33 +95,39 @@ fn cordic<const VECTORING: bool, const COORD: u8>(
 }
 
 /// Returns `F*(x*cos(z*PI) - y*sin(z*PI)), F*(x*sin(z*PI) + y*cos(z*PI))`
+#[inline]
 pub fn cos_sin(x: i32, y: i32, z: i32) -> (i32, i32) {
-    cordic::<ROTATE, CIRCULAR>(x, y, z, None)
+    cordic::<ROTATE, CIRCULAR>(x, y, z)
 }
 
 /// Returns `F*sqrt(x**2 + y**2), z + atan2(y, x)/PI`
+#[inline]
 pub fn sqrt_atan2(x: i32, y: i32, z: i32) -> (i32, i32) {
-    cordic::<DEROTATE, CIRCULAR>(x, y, z, None)
+    cordic::<DEROTATE, CIRCULAR>(x, y, z)
 }
 
 /// Returns `x, y + x*z`
+#[inline]
 pub fn mul(x: i32, y: i32, z: i32) -> i32 {
-    cordic::<ROTATE, LINEAR>(x, y, z, None).1
+    cordic::<ROTATE, LINEAR>(x, y, z).1
 }
 
 /// Returns `x, z + y/x`
+#[inline]
 pub fn div(x: i32, y: i32, z: i32) -> i32 {
-    cordic::<DEROTATE, LINEAR>(x, y, z, None).1
+    cordic::<DEROTATE, LINEAR>(x, y, z).1
 }
 
 /// Returns `G*(x*cosh(z) + y*sinh(z)), G*(x*sinh(z) + y*cosh(z))`
+#[inline]
 pub fn cosh_sinh(x: i32, y: i32, z: i32) -> (i32, i32) {
-    cordic::<ROTATE, HYPERBOLIC>(x, y, z, None)
+    cordic::<ROTATE, HYPERBOLIC>(x, y, z)
 }
 
 /// Returns `G*sqrt(x**2 - y**2), z + atanh2(y, x)`
+#[inline]
 pub fn sqrt_atanh2(x: i32, y: i32, z: i32) -> (i32, i32) {
-    cordic::<DEROTATE, HYPERBOLIC>(x, y, z, None)
+    cordic::<DEROTATE, HYPERBOLIC>(x, y, z)
 }
 
 #[cfg(test)]
